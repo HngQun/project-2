@@ -1,4 +1,4 @@
-"""Báo đổi IPv4 public và dự báo thời tiết theo lịch UTC (Python 3.9+)."""
+"""Báo đổi IPv4 public và dự báo thời tiết hằng ngày lúc 07:00 giờ Việt Nam (Python 3.9+)."""
 
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import threading
+from uuid import uuid4
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -70,6 +71,26 @@ def send_telegram_message(token, chat_id, text):
         data=payload,
         method="POST",
     )
+    telegram_request(request)
+
+
+def send_telegram_photo(token, chat_id, photo):
+    boundary = "weather-" + uuid4().hex
+    payload = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="weather.png"\r\n'
+        'Content-Type: image/png\r\n\r\n'
+    ).encode("utf-8") + photo + f'\r\n--{boundary}--\r\n'.encode("ascii")
+    request = Request(
+        f"https://api.telegram.org/bot{token}/sendPhoto",
+        data=payload,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    telegram_request(request)
+
+
+def telegram_request(request):
     try:
         with urlopen(request, timeout=TIMEOUT) as response:
             result = json.load(response)
@@ -104,29 +125,15 @@ def check_once(token, chat_id, state_file=STATE_FILE):
         LOG.info("Đã báo thay đổi IP: %s -> %s", old_ip, new_ip)
 
 
-def parse_notify_times(value):
-    """Đọc danh sách HH:MM theo UTC, ví dụ 00:00,09:00,17:00."""
-    result = set()
-    for item in value.split(","):
-        item = item.strip()
-        try:
-            parsed = datetime.strptime(item, "%H:%M").time()
-        except ValueError:
-            raise ValueError("TELEGRAM_NOTIFY_TIMES_UTC phải là danh sách HH:MM (UTC).") from None
-        if parsed.strftime("%H:%M") != item:
-            raise ValueError("TELEGRAM_NOTIFY_TIMES_UTC phải là danh sách HH:MM (UTC).")
-        result.add(parsed)
-    return sorted(result)
+def weather_day_start(now):
+    """Mốc 07:00 giờ Việt Nam của ngày gửi, kể cả khi API phải thử lại."""
+    return now.astimezone(VIETNAM).replace(hour=7, minute=0, second=0, microsecond=0)
 
 
 def get_weather_forecast(latitude, longitude, now):
     # Lấy cả hai đầu mút: lượng mưa/nắng tại T là tổng của giờ TRƯỚC T.
-    start = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-    end = (now.astimezone(UTC) + timedelta(hours=72)).replace(
-        minute=0, second=0, microsecond=0,
-    )
-    if end < now.astimezone(UTC) + timedelta(hours=72):
-        end += timedelta(hours=1)
+    start = weather_day_start(now).astimezone(UTC)
+    end = start + timedelta(hours=24)
     query = urlencode({
         "latitude": latitude, "longitude": longitude,
         "hourly": ",".join(WEATHER_FIELDS),
@@ -157,28 +164,28 @@ def get_weather_forecast(latitude, longitude, now):
             ):
                 raise ValueError
     except (KeyError, TypeError, ValueError):
-        raise RuntimeError("Open-Meteo thiếu dữ liệu dự báo 72 giờ; sẽ thử lại.") from None
+        raise RuntimeError("Open-Meteo thiếu dữ liệu dự báo 24 giờ; sẽ thử lại.") from None
     return hourly
 
 
-def format_weather_forecast(hourly, now, latitude, longitude):
-    start = now.astimezone(UTC)
-    end = start + timedelta(hours=72)
+def format_weather_forecast(hourly, now, location_name):
+    start = weather_day_start(now)
+    end = start + timedelta(hours=24)
     local = lambda value: value.astimezone(VIETNAM).strftime("%d/%m %H:%M")
     lines = [
-        f"DỰ BÁO THỜI TIẾT 72 GIỜ ({latitude}, {longitude})",
+        f"DỰ BÁO THỜI TIẾT 24 GIỜ ({location_name})",
         f"{local(start)} → {local(end)} (UTC+7)",
     ]
-    for day in range(3):
-        lower = (start + timedelta(days=day)).timestamp()
-        upper = lower + 86400
+    for block in range(3):
+        lower = (start + timedelta(hours=8 * block)).timestamp()
+        upper = lower + 8 * 3600
         indices = [i for i, stamp in enumerate(hourly["time"]) if lower <= stamp < upper]
         values = lambda field: [hourly[field][i] for i in indices]
-        # Cắt phần giao với từng khoảng 24h; phân bổ đều phần lẻ trong giờ.
-        weights = [max(0, min(stamp, upper) - max(stamp - 3600, lower)) / 3600
-                   for stamp in hourly["time"]]
-        rain = sum((r + s) * w for r, s, w in zip(hourly["rain"], hourly["showers"], weights))
-        sunshine = sum(s * w for s, w in zip(hourly["sunshine_duration"], weights)) / 3600
+        # Các đại lượng của giờ trước dùng (lower, upper], tránh cộng trùng.
+        accumulated = [i for i, stamp in enumerate(hourly["time"]) if lower < stamp <= upper]
+        rain = sum(hourly["rain"][i] + hourly["showers"][i] for i in accumulated)
+        sunshine = sum(hourly["sunshine_duration"][i] for i in accumulated) / 3600
+        rain_probability = max(hourly["precipitation_probability"][i] for i in accumulated)
         codes = Counter(values("weather_code"))
         conditions = "; ".join(WEATHER_CODES.get(code, f"Mã thời tiết {code}")
                                for code, _ in codes.most_common(2))
@@ -196,29 +203,30 @@ def format_weather_forecast(hourly, now, latitude, longitude):
             f"{local(datetime.fromtimestamp(lower, UTC))} → {local(datetime.fromtimestamp(upper, UTC))}",
             f"• {conditions}",
             f"• Nhiệt độ: {min(temperatures):.1f}–{max(temperatures):.1f} °C",
-            f"• {rain_text}; lượng mưa ~{rain:.1f} mm; xác suất cao nhất {max(values('precipitation_probability')):.0f}%",
+            f"• {rain_text}; lượng mưa ~{rain:.1f} mm; xác suất cao nhất {rain_probability:.0f}%",
             f"• Gió: {min(winds):.1f}–{max(winds):.1f} km/h",
             f"• Nắng ~{sunshine:.1f} giờ; {cloud_text}",
         ])
-    lines.append("\nNguồn: Open-Meteo (https://open-meteo.com/). Dữ liệu theo giờ, phần lẻ được ước tính.")
     return "\n".join(lines)
 
 
-def notify_weather_if_due(token, chat_id, notify_times, latitude, longitude,
-                          last_sent=None, now=None):
+def notify_weather_if_due(token, chat_id, latitude, longitude,
+                          last_sent=None, now=None, location_name="Hà Nội"):
     """Trả về mốc gửi mới nhất để vòng lặp giữ trong bộ nhớ, không lưu file."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     # Cho phép lệch tối đa 5 phút do vòng lặp/network; không gửi bù lịch cũ.
-    slots = [datetime.combine((now - timedelta(days=day)).date(), at, tzinfo=UTC)
-             for day in (0, 1) for at in notify_times]
-    due = [slot for slot in slots if 0 <= (now - slot).total_seconds() < 300]
-    if not due:
+    slot = weather_day_start(now).astimezone(UTC)
+    if not 0 <= (now - slot).total_seconds() < 300:
         return last_sent
-    slot = max(due)
     if last_sent is not None and last_sent >= slot:
         return last_sent
-    hourly = get_weather_forecast(latitude, longitude, now)
-    send_telegram_message(token, chat_id, format_weather_forecast(hourly, now, latitude, longitude))
+    hourly = get_weather_forecast(latitude, longitude, slot)
+    try:
+        from weather_image import render_weather_image
+    except ImportError:
+        raise RuntimeError("Cần cài Pillow: python -m pip install -r requirements.txt.") from None
+    photo = render_weather_image(hourly, weather_day_start(slot), location_name, WEATHER_CODES)
+    send_telegram_photo(token, chat_id, photo)
     LOG.info("Đã gửi dự báo thời tiết cho lịch %s UTC.", slot.strftime("%Y-%m-%d %H:%M"))
     # Chỉ cập nhật bộ nhớ khi Telegram xác nhận thành công, để lỗi API còn được thử lại.
     return slot
@@ -237,7 +245,7 @@ def main():
     except ValueError:
         raise SystemExit("CHECK_INTERVAL_SECONDS phải là số nguyên dương.") from None
     try:
-        notify_times = parse_notify_times(os.environ.get("TELEGRAM_NOTIFY_TIMES_UTC", "09:00"))
+        location_name = os.environ.get("WEATHER_LOCATION_NAME", "Hà Nội").strip() or "Hà Nội"
         latitude = float(os.environ.get("WEATHER_LATITUDE", "21.028333"))
         longitude = float(os.environ.get("WEATHER_LONGITUDE", "105.853333"))
         if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
@@ -255,27 +263,31 @@ def main():
         except BlockingIOError:
             raise SystemExit("Bot đã chạy trong tiến trình khác.") from None
         LOG.info("Theo dõi IPv4 public mỗi %s giây. Ctrl+C để dừng.", interval)
-        LOG.info("Lịch thời tiết UTC: %s (giờ Việt Nam = UTC + 7).",
-                 ",".join(at.strftime("%H:%M") for at in notify_times))
+        LOG.info("Lịch thời tiết: 07:00 hằng ngày giờ Việt Nam (00:00 UTC).")
         next_ip_check = datetime.now(UTC)
         last_weather_sent = None
         while not stop.is_set():
+            try:
+                last_weather_sent = notify_weather_if_due(
+                    token, chat_id, latitude, longitude,
+                    last_sent=last_weather_sent,
+                    location_name=location_name,
+                )
+            except (RuntimeError, OSError, ValueError) as exc:
+                LOG.error("%s", exc)
             if datetime.now(UTC) >= next_ip_check:
                 try:
                     check_once(token, chat_id)
                 except (RuntimeError, OSError, ValueError) as exc:
                     LOG.error("%s", exc)
                 next_ip_check = datetime.now(UTC) + timedelta(seconds=interval)
-            try:
-                last_weather_sent = notify_weather_if_due(
-                    token, chat_id, notify_times, latitude, longitude,
-                    last_sent=last_weather_sent,
-                )
-            except (RuntimeError, OSError, ValueError) as exc:
-                LOG.error("%s", exc)
-            # Lịch thời tiết vẫn được kiểm tra mỗi tối đa 30s dù interval IP lớn.
-            delay = max(0, (next_ip_check - datetime.now(UTC)).total_seconds())
-            stop.wait(min(30, delay))
+            # Thức dậy ngay mốc 07:00; lỗi API được thử lại mỗi tối đa 30s.
+            current = datetime.now(UTC)
+            next_weather = weather_day_start(current).astimezone(UTC)
+            if next_weather <= current:
+                next_weather += timedelta(days=1)
+            delay = max(0, (next_ip_check - current).total_seconds())
+            stop.wait(min(30, delay, (next_weather - current).total_seconds()))
 
 
 if __name__ == "__main__":
