@@ -228,7 +228,6 @@ def notify_weather_if_due(token, chat_id, latitude, longitude,
     photo = render_weather_image(hourly, weather_day_start(slot), location_name, WEATHER_CODES)
     send_telegram_photo(token, chat_id, photo)
     LOG.info("Đã gửi dự báo thời tiết cho lịch %s UTC.", slot.strftime("%Y-%m-%d %H:%M"))
-    # Chỉ cập nhật bộ nhớ khi Telegram xác nhận thành công, để lỗi API còn được thử lại.
     return slot
 
 
