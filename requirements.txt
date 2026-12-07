@@ -1,0 +1,2 @@
+# This bot uses only the Python standard library (Python 3.10+).
+# Keep this file for the Jenkins validation and Docker pip install step.
