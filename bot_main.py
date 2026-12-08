@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
+from http.client import HTTPConnection, HTTPException
 import ipaddress
 import json
 import logging
@@ -218,6 +219,54 @@ def ask_omniroute(question):
     return answer.strip()
 
 
+class DockerConnection(HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect("/var/run/docker.sock")
+
+
+def get_docker_report():
+    connection = DockerConnection("localhost", timeout=5)
+    try:
+        connection.request("GET", "/containers/json?all=true")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Docker API trả HTTP {response.status}.")
+        containers = json.load(response)
+    except FileNotFoundError:
+        raise RuntimeError("Không tìm thấy /var/run/docker.sock; cần mount Docker socket vào container bot.") from None
+    except PermissionError:
+        raise RuntimeError("Bot chưa có quyền truy cập Docker socket; kiểm tra user/group của container.") from None
+    except (OSError, HTTPException):
+        raise RuntimeError("Không kết nối được Docker daemon hoặc đã hết thời gian chờ.") from None
+    except (ValueError, UnicodeError):
+        raise RuntimeError("Docker API trả JSON không hợp lệ.") from None
+    finally:
+        connection.close()
+    if not isinstance(containers, list):
+        raise RuntimeError("Docker API trả danh sách container không hợp lệ.")
+    if not containers:
+        return "Docker: chưa có container nào."
+    lines = [f"Docker: {len(containers)} container (gồm cả đã dừng)."]
+    for container in containers:
+        names = ", ".join(name.lstrip("/") for name in container.get("Names", [])) or container.get("Id", "")[:12]
+        ports = []
+        for port in container.get("Ports", []):
+            target = f"{port['PrivatePort']}/{port['Type']}"
+            ports.append(f"{port.get('IP', '')}:{port['PublicPort']} → {target}" if "PublicPort" in port else target)
+        networks = container.get("NetworkSettings", {}).get("Networks", {})
+        lines.extend([
+            "",
+            names,
+            f"Trạng thái: {container.get('State', '?')} — {container.get('Status', '?')}",
+            f"Image: {container.get('Image', '?')}",
+            "Port: " + (", ".join(ports) or "không có"),
+            "Network: " + (", ".join(sorted(networks)) or "không có"),
+        ])
+    return "\n".join(lines)
+
+
 def dispatch_command(token, chat_id, command, state_file=STATE_FILE, question=""):
     match command:
         case "/ip":
@@ -229,6 +278,15 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE, question=""
 
         case "/check":
             send_telegram_message(token, chat_id, get_system_report())
+
+        case "/docker":
+            try:
+                report = get_docker_report()
+            except RuntimeError as exc:
+                send_telegram_message(token, chat_id, str(exc))
+                return
+            for start in range(0, len(report), 2000):
+                send_telegram_message(token, chat_id, report[start:start + 2000])
 
         case "/bot":
             if not question.strip():
@@ -254,7 +312,7 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE, question=""
             send_telegram_message(
                 token,
                 chat_id,
-                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Xem CPU, RAM, ổ đĩa, nhiệt độ CPU\n/bot <câu hỏi> - Hỏi AI\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
+                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Xem CPU, RAM, ổ đĩa, nhiệt độ CPU\n/docker - Xem container, trạng thái, port và network\n/bot <câu hỏi> - Hỏi AI\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
             )
 
         case _:
