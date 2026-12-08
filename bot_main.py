@@ -21,6 +21,11 @@ from urllib.request import Request, urlopen
 LOG = logging.getLogger(__name__)
 STATE_FILE = Path(__file__).resolve().parent / "last_ip.txt"
 TIMEOUT = 15
+SYSTEM_PROMPT = """Trả lời bằng văn bản thuần, không dùng Markdown.
+Không tạo bảng, không dùng ký tự | để chia cột, không dùng
+dòng phân cách ---, tiêu đề #, chữ đậm ** hoặc khối mã.
+Trình bày bằng các đoạn ngắn. Nếu cần liệt kê, đánh số
+1., 2., 3. Không tự thêm mục nguồn tham khảo khi không được yêu cầu."""
 
 
 def get_public_ip():
@@ -192,7 +197,10 @@ def ask_omniroute(question):
         endpoint,
         data=json.dumps({
             "model": model,
-            "messages": [{"role": "user", "content": question}],
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": question},
+            ],
             "stream": False,
         }, ensure_ascii=False).encode("utf-8"),
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
