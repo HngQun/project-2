@@ -1,6 +1,5 @@
-"""Báo khi IPv4 public thay đổi (Python 3.10+)."""
+"""Bot Telegram theo dõi IPv4, tài nguyên Linux, Docker và hỏi OmniRoute (Python 3.10+)."""
 
-from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 from http.client import HTTPConnection, HTTPException
@@ -22,7 +21,6 @@ from urllib.request import Request, urlopen
 LOG = logging.getLogger(__name__)
 STATE_FILE = Path(__file__).resolve().parent / "last_ip.txt"
 TIMEOUT = 15
-UTC = timezone.utc
 
 
 def get_public_ip():
@@ -45,16 +43,19 @@ def send_telegram(token, chat_id, old_ip, new_ip):
 
 
 def send_telegram_message(token, chat_id, text):
-    payload = urlencode({
-        "chat_id": chat_id,
-        "text": text,
-    }).encode("utf-8")
-    request = Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=payload,
-        method="POST",
-    )
-    telegram_request(request)
+    start = 0
+    while start < len(text):
+        chunk = text[start:start + 4096]
+        # Cắt theo UTF-16, giữ nguyên emoji và không vượt giới hạn Telegram.
+        chunk = chunk.encode("utf-16-le")[:8192].decode("utf-16-le", errors="ignore")
+        payload = urlencode({"chat_id": chat_id, "text": chunk}).encode("utf-8")
+        request = Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=payload,
+            method="POST",
+        )
+        telegram_request(request)
+        start += len(chunk)
 
 
 def telegram_request(request):
@@ -64,7 +65,7 @@ def telegram_request(request):
     except HTTPError as exc:
         # Không log URL của request vì URL chứa token.
         raise RuntimeError(f"Telegram trả HTTP {exc.code}; kiểm tra token/chat_id/quyền gửi.") from None
-    except (OSError, URLError, ValueError):
+    except (OSError, URLError, ValueError, HTTPException):
         raise RuntimeError("Không xác nhận được Telegram đã nhận tin; sẽ thử lại.") from None
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise RuntimeError("Telegram không xác nhận gửi thành công; sẽ thử lại.")
@@ -83,12 +84,16 @@ def get_telegram_updates(token, offset):
         method="POST",
     )
     result = telegram_request(request)
-    return result.get("result", [])
+    updates = result.get("result", [])
+    if not isinstance(updates, list):
+        raise RuntimeError("Telegram trả danh sách cập nhật không hợp lệ.")
+    return updates
 
 
 def get_cpu_usage():
     def read_times():
-        values = [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+        with Path("/proc/stat").open() as stream:
+            values = [int(value) for value in stream.readline().split()[1:9]]
         return sum(values), values[3] + values[4]
 
     total_before, idle_before = read_times()
@@ -146,10 +151,12 @@ def get_system_report():
     try:
         cpu_count = os.cpu_count()
         lines.append(f"CPU: {get_cpu_usage():.1f}% ({cpu_count} CPU logic)")
-        loads = os.getloadavg()
-        lines.append(describe_load(loads, cpu_count))
-    except (OSError, ValueError):
+    except (OSError, ValueError, IndexError):
         lines.append("CPU: không đọc được")
+    try:
+        lines.append(describe_load(os.getloadavg(), os.cpu_count()))
+    except OSError:
+        lines.append("Đánh giá load: không đọc được")
     try:
         memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
         for label, total_key, free_key in (("RAM", "MemTotal", "MemAvailable"), ("Swap", "SwapTotal", "SwapFree")):
@@ -176,7 +183,7 @@ def get_system_report():
 
 
 def ask_omniroute(question):
-    api_key = "sk-24387f9222d6a4c8-8ae9e0-8cb77ea5"
+    api_key = os.environ.get("OMNIROUTE_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("Chưa cấu hình OMNIROUTE_API_KEY cho bot.")
     endpoint = os.environ.get("OMNIROUTE_CHAT_URL", "http://omniroute:20128/v1/chat/completions").strip()
@@ -196,7 +203,7 @@ def ask_omniroute(question):
             result = json.load(response)
     except HTTPError as exc:
         raise RuntimeError(f"OmniRoute trả HTTP {exc.code}; kiểm tra API key, model và cấu hình dịch vụ.") from None
-    except (OSError, URLError) as exc:
+    except (OSError, URLError, HTTPException) as exc:
         reason = exc.reason if isinstance(exc, URLError) else exc
         if isinstance(reason, TimeoutError):
             message = "OmniRoute đã hết thời gian chờ; cần kiểm tra kết nối và thời gian xử lý API."
@@ -285,8 +292,7 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE, question=""
             except RuntimeError as exc:
                 send_telegram_message(token, chat_id, str(exc))
                 return
-            for start in range(0, len(report), 2000):
-                send_telegram_message(token, chat_id, report[start:start + 2000])
+            send_telegram_message(token, chat_id, report)
 
         case "/bot":
             if not question.strip():
@@ -297,9 +303,7 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE, question=""
             except RuntimeError as exc:
                 send_telegram_message(token, chat_id, str(exc))
                 return
-            # 2000 ký tự vẫn nằm trong giới hạn Telegram kể cả emoji dùng hai đơn vị UTF-16.
-            for start in range(0, len(answer), 2000):
-                send_telegram_message(token, chat_id, answer[start:start + 2000])
+            send_telegram_message(token, chat_id, answer)
 
         case "/status":
             try:
@@ -324,14 +328,19 @@ def handle_telegram_updates(token, chat_id, offset):
     authorized_chat_id = str(chat_id)
 
     for update in updates:
+        if not isinstance(update, dict):
+            continue
         update_id = update.get("update_id")
-        if isinstance(update_id, int):
-            offset = update_id + 1
+        if not isinstance(update_id, int) or update_id < offset:
+            continue
+        previous_offset = offset
+        offset = update_id + 1
 
         message = update.get("message")
         if not isinstance(message, dict):
             continue
-        if str(message.get("chat", {}).get("id", "")) != authorized_chat_id:
+        chat = message.get("chat")
+        if not isinstance(chat, dict) or str(chat.get("id", "")) != authorized_chat_id:
             continue
 
         text = message.get("text")
@@ -343,7 +352,12 @@ def handle_telegram_updates(token, chat_id, offset):
 
         command = words[0].lower().split("@", 1)[0]
         if command.startswith("/"):
-            dispatch_command(token, chat_id, command, question=words[1] if len(words) > 1 else "")
+            try:
+                dispatch_command(token, chat_id, command, question=words[1] if len(words) > 1 else "")
+            except (RuntimeError, OSError, ValueError, HTTPException) as exc:
+                # Chỉ thử lại từ lệnh lỗi, không chạy lại những lệnh đã thành công.
+                LOG.error("Xử lý lệnh Telegram thất bại (%s).", type(exc).__name__)
+                return previous_offset
 
     return offset
 
@@ -371,6 +385,15 @@ def check_once(token, chat_id, state_file=STATE_FILE):
     return new_ip
 
 
+def run_ip_checks(token, chat_id, interval, stop):
+    while not stop.is_set():
+        try:
+            check_once(token, chat_id)
+        except (RuntimeError, OSError, ValueError) as exc:
+            LOG.error("%s", exc)
+        stop.wait(interval)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -393,29 +416,20 @@ def main():
         except BlockingIOError:
             raise SystemExit("Bot đã chạy trong tiến trình khác.") from None
         LOG.info("Theo dõi IPv4 public mỗi %s giây. Ctrl+C để dừng.", interval)
-        next_ip_check = datetime.now(UTC)
-        next_command_check = datetime.now(UTC)
+        # Một worker IP duy nhất; các lệnh chat vẫn xử lý tuần tự như trước.
+        ip_worker = threading.Thread(target=run_ip_checks, args=(token, chat_id, interval, stop), name="ip-monitor")
+        ip_worker.start()
         telegram_offset = 0
-        while not stop.is_set():
-            now = datetime.now(UTC)
-            if now >= next_command_check:
+        try:
+            while not stop.is_set():
                 try:
                     telegram_offset = handle_telegram_updates(token, chat_id, telegram_offset)
-                except (RuntimeError, OSError, ValueError, json.JSONDecodeError) as exc:
+                except (RuntimeError, OSError, ValueError, HTTPException) as exc:
                     LOG.error("Telegram: %s", exc)
-                next_command_check = datetime.now(UTC) + timedelta(seconds=5)
-
-            if datetime.now(UTC) >= next_ip_check:
-                try:
-                    check_once(token, chat_id)
-                except (RuntimeError, OSError, ValueError) as exc:
-                    LOG.error("%s", exc)
-                next_ip_check = datetime.now(UTC) + timedelta(seconds=interval)
-
-            current = datetime.now(UTC)
-            ip_delay = max(0, (next_ip_check - current).total_seconds())
-            command_delay = max(0, (next_command_check - current).total_seconds())
-            stop.wait(min(30, ip_delay, command_delay))
+                stop.wait(5)
+        finally:
+            stop.set()
+            ip_worker.join()
 
 
 if __name__ == "__main__":
