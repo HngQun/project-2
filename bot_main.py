@@ -109,9 +109,7 @@ def get_cpu_temperatures(sys_path=Path("/sys")):
         for sensor in sorted(device.glob("temp*_input")):
             try:
                 value = float(sensor.read_text()) / 1000
-                label_file = sensor.with_name(sensor.name.replace("_input", "_label"))
-                label = label_file.read_text().strip() if label_file.exists() else sensor.stem
-                readings.append(f"{driver} {label}: {value:.1f} °C")
+                readings.append(value)
             except (OSError, ValueError):
                 continue
     if not readings:
@@ -120,7 +118,7 @@ def get_cpu_temperatures(sys_path=Path("/sys")):
                 label = (zone / "type").read_text().strip()
                 if "cpu" in label.lower() or label.lower() in {"x86_pkg_temp", "soc_thermal"}:
                     value = float((zone / "temp").read_text()) / 1000
-                    readings.append(f"{label}: {value:.1f} °C")
+                    readings.append(value)
             except (OSError, ValueError):
                 continue
     return readings
@@ -153,8 +151,8 @@ def get_system_report():
     except (OSError, ValueError, IndexError):
         lines.append("Uptime: không đọc được")
     temperatures = get_cpu_temperatures()
-    lines.append("Nhiệt độ CPU: " + ("; ".join(temperatures) if temperatures else "không đọc được (không có cảm biến hoặc thiếu quyền truy cập)"))
-    # Giữ báo cáo trong giới hạn tin nhắn Telegram khi máy có nhiều core.
+    # Dùng cảm biến CPU nóng nhất làm một giá trị chung.
+    lines.append("Nhiệt độ CPU: " + (f"{max(temperatures):.1f} °C" if temperatures else "không đọc được (không có cảm biến hoặc thiếu quyền truy cập)"))
     return "\n".join(lines)[:4000]
 
 
