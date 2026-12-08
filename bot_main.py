@@ -8,7 +8,9 @@ import logging
 import os
 from pathlib import Path
 import signal
+import shutil
 import threading
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -81,6 +83,81 @@ def get_telegram_updates(token, offset):
     return result.get("result", [])
 
 
+def get_cpu_usage():
+    def read_times():
+        values = [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+        return sum(values), values[3] + values[4]
+
+    total_before, idle_before = read_times()
+    time.sleep(0.2)
+    total_after, idle_after = read_times()
+    elapsed = total_after - total_before
+    if elapsed <= 0:
+        raise ValueError("Không có mẫu CPU mới")
+    return 100 * (1 - (idle_after - idle_before) / elapsed)
+
+
+def get_cpu_temperatures(sys_path=Path("/sys")):
+    readings = []
+    for device in sorted((sys_path / "class/hwmon").glob("hwmon*")):
+        try:
+            driver = (device / "name").read_text().strip()
+        except OSError:
+            continue
+        if driver not in {"coretemp", "k10temp", "zenpower", "cpu_thermal"}:
+            continue
+        for sensor in sorted(device.glob("temp*_input")):
+            try:
+                value = float(sensor.read_text()) / 1000
+                label_file = sensor.with_name(sensor.name.replace("_input", "_label"))
+                label = label_file.read_text().strip() if label_file.exists() else sensor.stem
+                readings.append(f"{driver} {label}: {value:.1f} °C")
+            except (OSError, ValueError):
+                continue
+    if not readings:
+        for zone in sorted((sys_path / "class/thermal").glob("thermal_zone*")):
+            try:
+                label = (zone / "type").read_text().strip()
+                if "cpu" in label.lower() or label.lower() in {"x86_pkg_temp", "soc_thermal"}:
+                    value = float((zone / "temp").read_text()) / 1000
+                    readings.append(f"{label}: {value:.1f} °C")
+            except (OSError, ValueError):
+                continue
+    return readings
+
+
+def get_system_report():
+    lines = ["Tài nguyên máy đang chạy bot:"]
+    try:
+        lines.append(f"CPU: {get_cpu_usage():.1f}% ({os.cpu_count()} CPU logic)")
+        lines.append("Load average (1/5/15 phút): " + " / ".join(f"{value:.2f}" for value in os.getloadavg()))
+    except (OSError, ValueError):
+        lines.append("CPU: không đọc được")
+    try:
+        memory = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+        for label, total_key, free_key in (("RAM", "MemTotal", "MemAvailable"), ("Swap", "SwapTotal", "SwapFree")):
+            total = int(memory[total_key].split()[0])
+            used = total - int(memory[free_key].split()[0])
+            percent = used / total * 100 if total else 0
+            lines.append(f"{label}: {used / 1024**2:.2f}/{total / 1024**2:.2f} GiB ({percent:.1f}%)")
+    except (OSError, ValueError, KeyError):
+        lines.append("RAM/Swap: không đọc được")
+    try:
+        disk = shutil.disk_usage("/")
+        lines.append(f"Ổ đĩa /: {disk.used / 1024**3:.1f}/{disk.total / 1024**3:.1f} GiB ({disk.used / disk.total * 100:.1f}%), trống {disk.free / 1024**3:.1f} GiB")
+    except OSError:
+        lines.append("Ổ đĩa /: không đọc được")
+    try:
+        minutes = int(float(Path("/proc/uptime").read_text().split()[0])) // 60
+        lines.append(f"Uptime: {minutes // 1440} ngày {minutes // 60 % 24} giờ {minutes % 60} phút")
+    except (OSError, ValueError, IndexError):
+        lines.append("Uptime: không đọc được")
+    temperatures = get_cpu_temperatures()
+    lines.append("Nhiệt độ CPU: " + ("; ".join(temperatures) if temperatures else "không đọc được (không có cảm biến hoặc thiếu quyền truy cập)"))
+    # Giữ báo cáo trong giới hạn tin nhắn Telegram khi máy có nhiều core.
+    return "\n".join(lines)[:4000]
+
+
 def dispatch_command(token, chat_id, command, state_file=STATE_FILE):
     match command:
         case "/ip":
@@ -91,11 +168,7 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE):
                 send_telegram_message(token, chat_id, f"Không lấy được IP hiện tại: {exc}")
 
         case "/check":
-            try:
-                current_ip = check_once(token, chat_id, state_file)
-                send_telegram_message(token, chat_id, f"Đã kiểm tra IP: {current_ip}")
-            except (RuntimeError, OSError, ValueError) as exc:
-                send_telegram_message(token, chat_id, f"Kiểm tra IP thất bại: {exc}")
+            send_telegram_message(token, chat_id, get_system_report())
 
         case "/status":
             try:
@@ -108,7 +181,7 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE):
             send_telegram_message(
                 token,
                 chat_id,
-                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Kiểm tra thay đổi IP ngay\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
+                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Xem CPU, RAM, ổ đĩa, nhiệt độ CPU\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
             )
 
         case _:
