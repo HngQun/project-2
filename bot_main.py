@@ -1,6 +1,7 @@
 """Báo khi IPv4 public thay đổi (Python 3.10+)."""
 
 from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import ipaddress
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import shutil
+import socket
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -193,8 +195,18 @@ def ask_omniroute(question):
             result = json.load(response)
     except HTTPError as exc:
         raise RuntimeError(f"OmniRoute trả HTTP {exc.code}; kiểm tra API key, model và cấu hình dịch vụ.") from None
-    except (OSError, URLError):
-        raise RuntimeError("Không kết nối được OmniRoute hoặc đã hết thời gian chờ.") from None
+    except (OSError, URLError) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        if isinstance(reason, TimeoutError):
+            message = "OmniRoute đã hết thời gian chờ; cần kiểm tra kết nối và thời gian xử lý API."
+        elif isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED:
+            message = "OmniRoute từ chối kết nối; kiểm tra dịch vụ, port 20128 và địa chỉ truy cập từ container bot."
+        elif isinstance(reason, socket.gaierror):
+            message = "Không phân giải tên miền OmniRoute hoặc proxy; kiểm tra DNS và cấu hình mạng Docker."
+        else:
+            # Chỉ gửi loại lỗi/mã lỗi, tránh lộ URL hoặc thông tin xác thực từ exception.
+            message = f"Lỗi kết nối OmniRoute ({type(reason).__name__}, errno {getattr(reason, 'errno', None)})."
+        raise RuntimeError(message) from None
     except (ValueError, UnicodeError):
         raise RuntimeError("OmniRoute trả dữ liệu JSON không hợp lệ.") from None
     try:
