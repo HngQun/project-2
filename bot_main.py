@@ -183,7 +183,7 @@ def get_system_report():
 
 
 def ask_omniroute(question):
-    api_key = os.environ.get("OMNIROUTE_API_KEY", "").strip()
+    api_key = "sk-24387f9222d6a4c8-8ae9e0-8cb77ea5"
     if not api_key:
         raise RuntimeError("Chưa cấu hình OMNIROUTE_API_KEY cho bot.")
     endpoint = os.environ.get("OMNIROUTE_CHAT_URL", "http://omniroute:20128/v1/chat/completions").strip()
