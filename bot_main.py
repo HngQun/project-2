@@ -156,7 +156,41 @@ def get_system_report():
     return "\n".join(lines)[:4000]
 
 
-def dispatch_command(token, chat_id, command, state_file=STATE_FILE):
+def ask_omniroute(question):
+    api_key = "sk-24387f9222d6a4c8-8ae9e0-8cb77ea5"
+    if not api_key:
+        raise RuntimeError("Chưa cấu hình OMNIROUTE_API_KEY cho bot.")
+    endpoint = os.environ.get("OMNIROUTE_CHAT_URL", "http://127.0.0.1:20128/v1/chat/completions").strip()
+    model = os.environ.get("OMNIROUTE_MODEL", "my-api").strip()
+    request = Request(
+        endpoint,
+        data=json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": question}],
+            "stream": False,
+        }, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=90) as response:
+            result = json.load(response)
+    except HTTPError as exc:
+        raise RuntimeError(f"OmniRoute trả HTTP {exc.code}; kiểm tra API key, model và cấu hình dịch vụ.") from None
+    except (OSError, URLError):
+        raise RuntimeError("Không kết nối được OmniRoute hoặc đã hết thời gian chờ.") from None
+    except (ValueError, UnicodeError):
+        raise RuntimeError("OmniRoute trả dữ liệu JSON không hợp lệ.") from None
+    try:
+        answer = result["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("OmniRoute không trả nội dung câu trả lời hợp lệ.") from None
+    if not isinstance(answer, str) or not answer.strip():
+        raise RuntimeError("OmniRoute trả câu trả lời trống.")
+    return answer.strip()
+
+
+def dispatch_command(token, chat_id, command, state_file=STATE_FILE, question=""):
     match command:
         case "/ip":
             try:
@@ -167,6 +201,19 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE):
 
         case "/check":
             send_telegram_message(token, chat_id, get_system_report())
+
+        case "/bot":
+            if not question.strip():
+                send_telegram_message(token, chat_id, "Cách dùng: /bot <câu hỏi>")
+                return
+            try:
+                answer = ask_omniroute(question)
+            except RuntimeError as exc:
+                send_telegram_message(token, chat_id, str(exc))
+                return
+            # 2000 ký tự vẫn nằm trong giới hạn Telegram kể cả emoji dùng hai đơn vị UTF-16.
+            for start in range(0, len(answer), 2000):
+                send_telegram_message(token, chat_id, answer[start:start + 2000])
 
         case "/status":
             try:
@@ -179,7 +226,7 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE):
             send_telegram_message(
                 token,
                 chat_id,
-                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Xem CPU, RAM, ổ đĩa, nhiệt độ CPU\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
+                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Xem CPU, RAM, ổ đĩa, nhiệt độ CPU\n/bot <câu hỏi> - Hỏi OmniRoute\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
             )
 
         case _:
@@ -204,13 +251,13 @@ def handle_telegram_updates(token, chat_id, offset):
         text = message.get("text")
         if not isinstance(text, str):
             continue
-        words = text.strip().lower().split()
+        words = text.strip().split(maxsplit=1)
         if not words:
             continue
 
-        command = words[0].split("@", 1)[0]
+        command = words[0].lower().split("@", 1)[0]
         if command.startswith("/"):
-            dispatch_command(token, chat_id, command)
+            dispatch_command(token, chat_id, command, question=words[1] if len(words) > 1 else "")
 
     return offset
 
