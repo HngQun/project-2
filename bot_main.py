@@ -124,11 +124,27 @@ def get_cpu_temperatures(sys_path=Path("/sys")):
     return readings
 
 
+def describe_load(loads, cpu_count):
+    if not cpu_count:
+        return "Chưa đánh giá được tải vì không xác định được số CPU logic."
+    ratio = loads[0] / cpu_count
+    # Ngưỡng tham khảo theo số CPU logic, không thay thế kiểm tra CPU/I/O thực tế.
+    if ratio < 0.7:
+        level = "Thấp"
+    elif ratio <= 1:
+        level = "Khá cao"
+    else:
+        level = "Cao; cần kiểm tra thêm CPU và I/O"
+    return f"Đánh giá load: {level} (so với {cpu_count} CPU logic)."
+
+
 def get_system_report():
     lines = ["Tài nguyên máy đang chạy bot:"]
     try:
-        lines.append(f"CPU: {get_cpu_usage():.1f}% ({os.cpu_count()} CPU logic)")
-        lines.append("Load average (1/5/15 phút): " + " / ".join(f"{value:.2f}" for value in os.getloadavg()))
+        cpu_count = os.cpu_count()
+        lines.append(f"CPU: {get_cpu_usage():.1f}% ({cpu_count} CPU logic)")
+        loads = os.getloadavg()
+        lines.append(describe_load(loads, cpu_count))
     except (OSError, ValueError):
         lines.append("CPU: không đọc được")
     try:
@@ -226,7 +242,7 @@ def dispatch_command(token, chat_id, command, state_file=STATE_FILE, question=""
             send_telegram_message(
                 token,
                 chat_id,
-                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Xem CPU, RAM, ổ đĩa, nhiệt độ CPU\n/bot <câu hỏi> - Hỏi OmniRoute\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
+                "Lệnh hỗ trợ:\n/ip - Xem IP hiện tại\n/check - Xem CPU, RAM, ổ đĩa, nhiệt độ CPU\n/bot <câu hỏi> - Hỏi AI\n/status - Xem trạng thái bot\n/help - Xem danh sách lệnh",
             )
 
         case _:
